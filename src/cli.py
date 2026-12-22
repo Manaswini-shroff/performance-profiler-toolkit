@@ -1,14 +1,16 @@
 """Command-line interface for the Performance Profiler Toolkit.
 
 Provides subcommands for profiling running processes, running benchmark
-suites, comparing profiling sessions, and generating reports in multiple
-formats.
+suites, comparing profiling sessions, generating reports, running AI/ML
+inference benchmarks, and parsing ETW traces.
 
 Usage:
     python -m src.cli profile --pid <PID> [--duration 10] [--output result.json]
     python -m src.cli benchmark --suite cpu|memory|io|all [--iterations 50]
     python -m src.cli compare --baseline base.json --optimized opt.json
     python -m src.cli report --input data.json --format text|html|json
+    python -m src.cli ai-benchmark --model linear|cnn_sim|transformer_sim|all
+    python -m src.cli etw --trace-file trace.csv --analyze cpu|io|context-switches|all
 """
 
 import argparse
@@ -29,6 +31,8 @@ from src.analyzer.statistical_analyzer import StatisticalAnalyzer
 from src.reporter.text_reporter import TextReporter
 from src.reporter.html_reporter import HTMLReporter
 from src.reporter.json_reporter import JSONReporter
+from src.benchmarks.ai_benchmark import AIBenchmark, AIBenchmarkResult
+from src.profiler.etw_parser import ETWTraceParser, generate_sample_trace
 
 
 logger = logging.getLogger("profiler-toolkit")
@@ -260,6 +264,131 @@ def cmd_report(args: argparse.Namespace) -> None:
     logger.info(f"Report saved to {output_path}")
 
 
+def cmd_ai_benchmark(args: argparse.Namespace) -> None:
+    """Execute the 'ai-benchmark' subcommand.
+
+    Args:
+        args: Parsed command-line arguments with model, iterations,
+              warmup, batch_sizes, output.
+    """
+    model_types: List[str] = []
+    if args.model == "all":
+        model_types = list(AIBenchmark.SUPPORTED_MODELS)
+    else:
+        model_types = [args.model]
+
+    batch_sizes = [int(x) for x in args.batch_sizes.split(",")]
+    iterations = args.iterations
+    warmup = args.warmup
+    output = args.output
+
+    all_results: List[AIBenchmarkResult] = []
+
+    for model in model_types:
+        logger.info(
+            f"Running AI benchmark: model={model}, "
+            f"iterations={iterations}, batch_sizes={batch_sizes}"
+        )
+        bench = AIBenchmark(
+            model_type=model,
+            input_size=args.input_size,
+            batch_sizes=batch_sizes,
+        )
+        batch_results = bench.compare_batch_sizes(
+            iterations=iterations,
+            warmup=warmup,
+        )
+        all_results.extend(batch_results.values())
+
+    if output:
+        result_data: Dict[str, Any] = {
+            "ai_benchmark": [r.to_dict() for r in all_results],
+        }
+        reporter = JSONReporter()
+        json_str = reporter.generate(result_data)
+        reporter.save(json_str, output)
+        logger.info(f"Results saved to {output}")
+    else:
+        AIBenchmark.print_report(all_results)
+
+
+def cmd_etw(args: argparse.Namespace) -> None:
+    """Execute the 'etw' subcommand.
+
+    Args:
+        args: Parsed command-line arguments with trace_file, generate_sample,
+              sample_output, analyze, output.
+    """
+    # Handle --generate-sample first
+    if args.generate_sample:
+        out_path = args.sample_output or "sample_trace.csv"
+        path = generate_sample_trace(output_path=out_path)
+        logger.info(f"Sample trace generated: {path}")
+        print(f"Sample trace written to {path}")
+        return
+
+    if not args.trace_file:
+        logger.error("--trace-file is required (or use --generate-sample)")
+        sys.exit(1)
+
+    parser = ETWTraceParser(args.trace_file)
+    events = parser.parse()
+    logger.info(f"Parsed {len(events)} events from {args.trace_file}")
+
+    analyze = args.analyze
+
+    sections: List[str] = []
+
+    if analyze in ("context-switches", "all"):
+        cs = parser.analyze_context_switches(events)
+        sections.append("=== Context Switch Analysis ===")
+        sections.append(f"Total switches  : {cs.total_switches}")
+        sections.append(f"Avg time between: {cs.avg_time_between_us:.2f} us")
+        sections.append("Top switchers:")
+        for name, count in cs.top_switchers[:10]:
+            sections.append(f"  {name:<30s} {count}")
+        sections.append("")
+
+    if analyze in ("cpu", "all"):
+        cpu = parser.analyze_cpu_usage(events)
+        sections.append("=== CPU Usage Analysis ===")
+        sorted_cpu = sorted(
+            cpu.per_process_cpu.items(), key=lambda x: x[1], reverse=True,
+        )
+        for name, cpu_us in sorted_cpu[:10]:
+            sections.append(f"  {name:<30s} {cpu_us:>12.0f} us")
+        if cpu.peak_periods:
+            sections.append(f"Peak periods: {len(cpu.peak_periods)}")
+        sections.append("")
+
+    if analyze in ("io", "all"):
+        io_res = parser.analyze_disk_io(events)
+        sections.append("=== Disk I/O Analysis ===")
+        sections.append(f"Total read      : {io_res.total_read_bytes:,} bytes")
+        sections.append(f"Total write     : {io_res.total_write_bytes:,} bytes")
+        sections.append(f"Sequential ratio: {io_res.sequential_ratio:.2%}")
+        sections.append(f"Avg queue depth : {io_res.avg_queue_depth:.2f}")
+        sections.append("")
+
+    if analyze == "all":
+        summary = parser.generate_summary(events)
+        sections.append("=== Summary ===")
+        sections.append(f"Trace duration: {summary.duration_ms:.3f} ms")
+        sections.append("Recommendations:")
+        for rec in summary.recommendations:
+            sections.append(f"  - {rec}")
+        sections.append("")
+
+    report_text = "\n".join(sections)
+
+    if args.output:
+        with open(args.output, "w", encoding="utf-8") as fh:
+            fh.write(report_text)
+        logger.info(f"ETW analysis saved to {args.output}")
+    else:
+        print(report_text)
+
+
 def _extract_flat_metrics(data: Dict[str, Any]) -> Dict[str, float]:
     """Extract a flat dictionary of numeric metrics from nested profiling data.
 
@@ -431,6 +560,83 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output file path. Auto-generated if not set.",
     )
 
+    # --- ai-benchmark subcommand ---
+    ai_parser = subparsers.add_parser(
+        "ai-benchmark",
+        help="Run AI/ML inference benchmarks across model types and batch sizes.",
+    )
+    ai_parser.add_argument(
+        "--model",
+        choices=["linear", "cnn_sim", "transformer_sim", "all"],
+        default="all",
+        help="Model type to benchmark (default: all).",
+    )
+    ai_parser.add_argument(
+        "--iterations",
+        type=int,
+        default=100,
+        help="Number of measured iterations per configuration (default: 100).",
+    )
+    ai_parser.add_argument(
+        "--warmup",
+        type=int,
+        default=10,
+        help="Number of warm-up iterations (default: 10).",
+    )
+    ai_parser.add_argument(
+        "--batch-sizes",
+        type=str,
+        default="1,8,32,64",
+        help="Comma-separated batch sizes (default: 1,8,32,64).",
+    )
+    ai_parser.add_argument(
+        "--input-size",
+        type=int,
+        default=256,
+        help="Input dimension for the model (default: 256).",
+    )
+    ai_parser.add_argument(
+        "--output", "-o",
+        type=str,
+        default=None,
+        help="Output file path (JSON). If not set, prints to stdout.",
+    )
+
+    # --- etw subcommand ---
+    etw_parser = subparsers.add_parser(
+        "etw",
+        help="Parse and analyse ETW (Event Tracing for Windows) trace files.",
+    )
+    etw_parser.add_argument(
+        "--trace-file",
+        type=str,
+        default=None,
+        help="Path to an ETW trace file (.csv, .txt, or .xml).",
+    )
+    etw_parser.add_argument(
+        "--analyze",
+        choices=["cpu", "io", "context-switches", "all"],
+        default="all",
+        help="Analysis type to run (default: all).",
+    )
+    etw_parser.add_argument(
+        "--generate-sample",
+        action="store_true",
+        help="Generate a sample CSV trace file for testing/demo.",
+    )
+    etw_parser.add_argument(
+        "--sample-output",
+        type=str,
+        default=None,
+        help="Output path for generated sample trace (default: sample_trace.csv).",
+    )
+    etw_parser.add_argument(
+        "--output", "-o",
+        type=str,
+        default=None,
+        help="Output file for analysis results. If not set, prints to stdout.",
+    )
+
     return parser
 
 
@@ -450,6 +656,8 @@ def main() -> None:
         "benchmark": cmd_benchmark,
         "compare": cmd_compare,
         "report": cmd_report,
+        "ai-benchmark": cmd_ai_benchmark,
+        "etw": cmd_etw,
     }
 
     handler = command_map.get(args.command)

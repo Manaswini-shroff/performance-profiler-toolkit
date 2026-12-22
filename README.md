@@ -17,6 +17,8 @@ A comprehensive performance profiling and analysis toolkit for Windows applicati
 - **Before/After Comparison** - Compare profiling sessions with absolute/percentage change and statistical significance testing
 - **Statistical Analysis** - Mean, median, percentiles (P50/P90/P95/P99), confidence intervals, outlier detection
 - **Benchmark Suite** - Pre-built CPU, memory, and I/O benchmarks with warm-up iterations and cooldown support
+- **AI/ML Inference Benchmark** - On-device ML inference benchmarking across model types (linear, CNN, transformer) with latency percentiles, throughput, and hardware detection
+- **ETW Trace Parser** - Parse and analyse ETW (Event Tracing for Windows) trace files exported from WPR/WPA/xperf for CPU usage, context switches, disk I/O, and wait-chain analysis
 - **Multi-Format Reports** - Generate plain text, self-contained HTML, or machine-readable JSON reports
 
 ## Architecture
@@ -24,7 +26,8 @@ A comprehensive performance profiling and analysis toolkit for Windows applicati
 ```
 +------------------------------------------------------+
 |                      CLI Layer                        |
-|   profile | benchmark | compare | report             |
+| profile | benchmark | compare | report               |
+| ai-benchmark | etw                                   |
 +------------------------------------------------------+
         |            |            |           |
 +-------v---+ +-----v------+ +--v--------+ +v----------+
@@ -35,6 +38,7 @@ A comprehensive performance profiling and analysis toolkit for Windows applicati
 | I/O       | |   - CPU    | | Statistics| | JSON       |
 | Process   | |   - Memory | |           | |            |
 | Sampling  | |   - I/O    | |           | |            |
+| ETW       | | AI/ML      | |           | |            |
 +-----------+ +------------+ +-----------+ +------------+
         |            |            |
 +-------v------------v------------v---------------------+
@@ -94,6 +98,45 @@ profiler-toolkit benchmark --suite memory --output mem_bench.json
 
 # Run I/O benchmarks
 profiler-toolkit benchmark --suite io --output io_bench.json
+```
+
+### AI/ML Inference Benchmark
+
+Benchmark on-device ML inference latency and throughput across different model simulations (pure numpy -- no PyTorch/TensorFlow required):
+
+```bash
+# Benchmark all model types with default batch sizes
+profiler-toolkit ai-benchmark --model all --iterations 100
+
+# Benchmark only the linear model with custom batch sizes
+profiler-toolkit ai-benchmark --model linear --batch-sizes 1,16,64,128
+
+# Benchmark transformer simulation and save results
+profiler-toolkit ai-benchmark --model transformer_sim --iterations 50 --output ai_results.json
+
+# CNN simulation with a specific input size
+profiler-toolkit ai-benchmark --model cnn_sim --input-size 64 --batch-sizes 1,4,8
+```
+
+### ETW Trace Parser
+
+Parse and analyse ETW (Event Tracing for Windows) trace files exported from WPR/WPA/xperf:
+
+```bash
+# Generate a sample trace for testing
+profiler-toolkit etw --generate-sample --sample-output demo_trace.csv
+
+# Analyse all aspects of a trace file
+profiler-toolkit etw --trace-file trace.csv --analyze all
+
+# Analyse only CPU usage
+profiler-toolkit etw --trace-file trace.csv --analyze cpu
+
+# Analyse disk I/O patterns
+profiler-toolkit etw --trace-file trace.csv --analyze io --output io_report.txt
+
+# Analyse context switches
+profiler-toolkit etw --trace-file trace.csv --analyze context-switches
 ```
 
 ### Compare Profiling Sessions
@@ -157,6 +200,26 @@ analyzer = StatisticalAnalyzer(bench_result.wall_times)
 summary = analyzer.summary()
 print(f"Mean: {summary.mean:.6f}, Std Dev: {summary.std_dev:.6f}")
 print(f"95% CI: [{summary.confidence_interval_95[0]:.6f}, {summary.confidence_interval_95[1]:.6f}]")
+
+# AI/ML inference benchmark
+from src.benchmarks.ai_benchmark import AIBenchmark
+
+ai_bench = AIBenchmark(model_type="transformer_sim", input_size=128, batch_sizes=[1, 8, 32])
+results = ai_bench.compare_batch_sizes(iterations=50, warmup=5)
+for bs, result in results.items():
+    print(f"Batch {bs}: avg={result.avg_latency_ms:.2f}ms, P95={result.p95_latency_ms:.2f}ms")
+AIBenchmark.print_report(list(results.values()))
+
+# ETW trace parsing
+from src.profiler.etw_parser import ETWTraceParser, generate_sample_trace
+
+trace_path = generate_sample_trace("demo_trace.csv")
+parser = ETWTraceParser(trace_path)
+events = parser.parse()
+summary = parser.generate_summary()
+print(f"Duration: {summary.duration_ms:.1f}ms, Events: {len(events)}")
+for rec in summary.recommendations:
+    print(f"  - {rec}")
 ```
 
 ## Sample Output
@@ -212,10 +275,10 @@ pytest tests/ -v --tb=short
 ```
 performance-profiler-toolkit/
 +-- src/
-|   +-- profiler/          # CPU, memory, I/O, process, sampling profilers
+|   +-- profiler/          # CPU, memory, I/O, process, sampling profilers, ETW trace parser
 |   +-- analyzer/          # Bottleneck detection, comparison, statistics
 |   +-- reporter/          # Text, HTML, JSON report generators
-|   +-- benchmarks/        # Benchmark runner and pre-built suites
+|   +-- benchmarks/        # Benchmark runner, pre-built suites, AI/ML inference benchmarks
 |   +-- cli.py             # CLI entry point with argparse subcommands
 +-- tests/                 # pytest test suite
 +-- docs/                  # Architecture, usage guide, sample reports
@@ -224,17 +287,31 @@ performance-profiler-toolkit/
 
 ## Key Design Decisions
 
-- **No heavy dependencies**: Only `psutil` as the runtime dependency. All profiling uses Python stdlib modules (`cProfile`, `tracemalloc`, `threading`).
+- **No heavy dependencies**: Only `psutil` and `numpy` as runtime dependencies. All profiling uses Python stdlib modules (`cProfile`, `tracemalloc`, `threading`). AI benchmarks use numpy (no PyTorch/TensorFlow).
 - **Dataclass-based results**: All profiling results use `@dataclass` for structured, type-safe, serializable data containers.
 - **Separation of concerns**: Profiling, analysis, and reporting are independent layers that communicate through data classes.
 - **Statistical rigor**: Benchmark results include confidence intervals, percentile distributions, and optional significance testing for comparisons.
+
+## Documentation
+
+The `docs/` directory includes architecture notes, usage guides, and in-depth Windows debugging resources:
+
+- **[WinDbg Debugging Guide](docs/windbg_debugging_guide.md)** — A practical, hands-on guide to Windows debugging with WinDbg. Covers BSOD analysis, memory leak diagnosis, deadlock investigation, high-CPU debugging, and handle leak detection with real commands, realistic output, and step-by-step case studies.
+- **[Debugging Case Study: Memory Leak](docs/debugging_case_study.md)** — A detailed engineering investigation report walking through the full diagnosis of a Windows service memory leak, from initial perfmon triage through UMDH differential analysis and WinDbg heap inspection to root cause and fix verification.
+- [Architecture Overview](docs/architecture.md)
+- [Usage Guide](docs/usage_guide.md)
+- [Sample Report](docs/sample_report.md)
+
+Includes practical WinDbg debugging guides and real-world case studies for Windows system debugging. These complement the profiler toolkit by covering the deeper, post-mortem analysis layer — when you need to go beyond application-level profiling and inspect raw process or kernel state.
 
 ## Relevant Skills Demonstrated
 
 - **Performance analysis & debugging** on Windows systems
 - **Data-driven optimization** with statistical confidence
 - **Systems-level profiling** (CPU, memory, I/O, process handles/threads)
-- **Python systems programming** with `psutil`, `cProfile`, `tracemalloc`
+- **AI/ML inference benchmarking** across silicon capabilities (CPU, GPU, NPU detection)
+- **ETW trace parsing** for Windows debugging and performance-analysis workflows
+- **Python systems programming** with `psutil`, `cProfile`, `tracemalloc`, `numpy`
 - **Clean architecture** with type hints, docstrings, and comprehensive tests
 
 ## License
